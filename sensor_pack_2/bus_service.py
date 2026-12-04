@@ -3,7 +3,6 @@
 # Copyright (c) 2022 Roman Shevchik   goctaprog@gmail.com
 """MicroPython модуль для работы с шинами ввода/вывода"""
 
-import math
 from machine import I2C, SPI, Pin
 
 def mpy_bl(value: int) -> int:
