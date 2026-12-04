@@ -532,7 +532,7 @@ class AirQualityIndex:
             return None
 
         # Расчёт абсолютной влажности и компенсация газа.
-        # Использую невалидирующие внутренние функции utils: вход уже проверен выше,
+        # Использую внутренние функции utils без проверки входа: вход уже проверен выше,
         # повторная проверка была бы лишней работой и могла бы бросить ValueError наружу.
         rho_max = utils._water_sat_density(temperature)
         abs_humidity = utils._absolute_humidity(relative_humidity, rho_max)
