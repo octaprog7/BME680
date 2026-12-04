@@ -1,0 +1,26 @@
+# Python / MicroPython
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+
+# Состояние и временные файлы трекера
+aqi_state.json
+*.tmp
+
+# Локальные базы и данные (при необходимости раскомментируйте)
+# *.ods
+# *.txt
+
+# ОС
+.DS_Store
+Thumbs.db
