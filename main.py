@@ -405,6 +405,18 @@ if __name__ == '__main__':
     # Счётчик сделанных чистых снимков
     clean_saves = 0
     burn_in_saved = tracker.get_burn_in_cycles() == 0
+    # Причина выхода (для финальной строки лога):
+    #   None - цикл завершился сам, по одному из двух условий while:
+    #          * "сделаны все чистые снимки" - clean_saves достиг MAX_CLEAN_SAVES,
+    #            то есть набрано нужное число подтверждённых снимков эталона;
+    #          * "бюджет циклов" - cycle достиг MAX_MAIN_CYCLES. Это предел числа
+    #            итераций главного цикла, вычисленный из SESSION_TIME_S и
+    #            фактического периода датчика (защита от бесконечной сессии);
+    #   "interrupted by user" - нажали Ctrl-C;
+    #   "too many invalid gas readings" - сработал InvalidGasGuard: защита от
+    #          зависшего/неисправного газового датчика (слишком много неверных
+    #          отсчётов подряд).
+    exit_reason = None
     start_t = time.ticks_ms()
 
     # Правильная последовательность для этого драйвера: запуск -> ожидание -> next(bme)
@@ -428,6 +440,7 @@ if __name__ == '__main__':
                 print(f"    -> Gas invalid! gas_valid={gas_valid}, heat_stab={heat_stab}")
                 if not gas_guard.update(False):
                     print("    -> Too many invalid gas readings in a row, stopping")
+                    exit_reason = "too many invalid gas readings"
                     break
                 continue
 
@@ -473,15 +486,18 @@ if __name__ == '__main__':
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
+        exit_reason = "interrupted by user"
     finally:
         elapsed_ms = time.ticks_diff(time.ticks_ms(), start_t)
         actual_period_ms = elapsed_ms / cycle if cycle > 0 else 0.0
-        if clean_saves >= MAX_CLEAN_SAVES:
-            reason = "max clean snapshots reached"
-        elif cycle >= MAX_MAIN_CYCLES:
-            reason = "cycle budget"
-        else:
-            reason = "too many invalid gas readings"
+        reason = exit_reason
+        if reason is None:
+            if clean_saves >= MAX_CLEAN_SAVES:
+                reason = "max clean snapshots reached"
+            elif cycle >= MAX_MAIN_CYCLES:
+                reason = "cycle budget"
+            else:
+                reason = "loop ended"
 
         if actual_period_ms > 0:
             minutes, seconds = divmod(elapsed_ms // MS_PER_SECOND, SECONDS_PER_MINUTE)
