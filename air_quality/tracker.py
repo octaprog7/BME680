@@ -65,6 +65,7 @@ import json
 from micropython import const
 from air_quality import utils
 from sensor_pack_2.ring_buffer import MeanRingBuffer
+from sensor_pack_2.crc_mod import crc8
 
 
 class AQIResult:
@@ -88,8 +89,11 @@ class AQIResult:
         self.absolute_humidity = 0.0
 
 # Постоянные
-# Версия формата файла состояния трекера
-_AQI_STATE_VERSION = const(3)
+# Версия формата файла состояния трекера (4: добавлен CRC-8 заголовок)
+_AQI_STATE_VERSION = const(4)
+# CRC-8 файла состояния: полином 0x31, начальное значение 0xFF (см. crc_mod.py)
+_STATE_CRC_POLY = const(0x31)
+_STATE_CRC_INIT = const(0xFF)
 _MIN_BURN_IN_CYCLES = const(10)
 # кол-во последних отсчётов прогрева (статистика по числу выборок, а не по времени)
 _BURN_IN_TAIL = const(60)
@@ -388,6 +392,9 @@ class AirQualityIndex:
         gas_recal_step (безобидно, окно наполнится чуть позже) и, если не был
         сохранен завершенный прогрев, - весь прогрев целиком.
 
+        Формат файла: первая строка "crc8=0xNN" с CRC-8, затем JSON-строка
+        состояния. CRC считается по байтам JSON-строки.
+
         :param filename: путь к файлу (например, "aqi_state.json").
         :return: True, если состояние актуально на диске (записано сейчас или
             не менялось с последней записи); False, если сохранять нечего -
@@ -400,10 +407,14 @@ class AirQualityIndex:
         if not self._need_save():
             return True  # ничего не изменилось
         state = self.get_state()
+        # Сериализую состояние в строку и считаю CRC-8 по ее байтам.
+        payload = json.dumps(state)
+        crc = crc8(payload.encode(), _STATE_CRC_POLY, _STATE_CRC_INIT)
+        text = "crc8=0x%02X\n%s" % (crc, payload)
         # Сначала пишу во временный файл, затем атомарно заменяю целевой.
         tmp_filename = filename + ".tmp"
         with open(tmp_filename, "w") as f:
-            json.dump(state, f)
+            f.write(text)
         try:
             # Атомарная замена: rename поверх целевого файла. На POSIX/LittleFS
             # перезапись атомарна, поэтому при сбое питания состояние не теряется.
@@ -420,7 +431,7 @@ class AirQualityIndex:
             except OSError:
                 # rename не поддерживается вообще - пишу напрямую в целевой файл
                 with open(filename, "w") as f:
-                    json.dump(state, f)
+                    f.write(text)
                 # Удаляю tmp, если остался
                 try:
                     os.remove(tmp_filename)
@@ -431,18 +442,45 @@ class AirQualityIndex:
         return True
 
     def load_from_file(self, filename):
-        """Загружает состояние трекера из JSON-файла.
+        """Загружает состояние трекера из файла с проверкой CRC-8.
+
+        Формат файла: первая строка "crc8=0xNN", далее JSON-строка состояния.
+        CRC-8 считается по байтам JSON-строки. При несовпадении (порча файла,
+        ручная правка) состояние отвергается и калибровка начинается заново.
 
         :param filename: путь к файлу.
-        :return: True, если состояние успешно загружено; False, если файл
-            отсутствует, поврежден или не прошел проверку параметров.
+        :return: True, если состояние успешно загружено и CRC совпал; False,
+            если файл отсутствует, поврежден, не прошел проверку CRC или
+            параметров.
         """
         try:
             with open(filename, "r") as f:
-                state = json.load(f)
+                raw = f.read()
         except OSError:
             # Файл не существует - начинаю с исходного состояния
             return False
+        except Exception as ex:
+            # Непонятная ошибка
+            print(f"Warning: Failed to load AQI state: {ex}")
+            return False
+
+        # --- проверка CRC-8 ---
+        head, sep, payload = raw.partition("\n")
+        if not sep:
+            print(f"Warning: AQI state file {filename} has no CRC header, starting fresh")
+            return False
+        try:
+            saved_crc = int(head.split("=", 1)[1], 16)
+        except (IndexError, ValueError):
+            print(f"Warning: AQI state file {filename} has invalid CRC header, starting fresh")
+            return False
+        if crc8(payload.encode(), _STATE_CRC_POLY, _STATE_CRC_INIT) != saved_crc:
+            print(f"Warning: AQI state file {filename} CRC mismatch, starting fresh")
+            return False
+
+        # --- разбор JSON ---
+        try:
+            state = json.loads(payload)
         except ValueError:
             # Файл повреждён (неверный JSON)
             print(f"Warning: AQI state file {filename} is corrupted, starting fresh")
