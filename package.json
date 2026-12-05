@@ -1,0 +1,18 @@
+{
+  "name": "bme680",
+  "urls": [
+    ["bme680mod.py", "github:octaprog7/BME680/bme680mod.py"],
+    ["sensor_pack_2/__init__.py", "github:octaprog7/BME680/sensor_pack_2/__init__.py"],
+    ["sensor_pack_2/base_sensor.py", "github:octaprog7/BME680/sensor_pack_2/base_sensor.py"],
+    ["sensor_pack_2/bitfield.py", "github:octaprog7/BME680/sensor_pack_2/bitfield.py"],
+    ["sensor_pack_2/bmp_common.py", "github:octaprog7/BME680/sensor_pack_2/bmp_common.py"],
+    ["sensor_pack_2/bus_service.py", "github:octaprog7/BME680/sensor_pack_2/bus_service.py"],
+    ["sensor_pack_2/crc_mod.py", "github:octaprog7/BME680/sensor_pack_2/crc_mod.py"],
+    ["sensor_pack_2/ring_buffer.py", "github:octaprog7/BME680/sensor_pack_2/ring_buffer.py"],
+    ["air_quality/__init__.py", "github:octaprog7/BME680/air_quality/__init__.py"],
+    ["air_quality/tracker.py", "github:octaprog7/BME680/air_quality/tracker.py"],
+    ["air_quality/utils.py", "github:octaprog7/BME680/air_quality/utils.py"]
+  ],
+  "version": "1.0.0",
+  "deps": []
+}
