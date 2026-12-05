@@ -230,6 +230,10 @@ class CleanAirStreak:
     def is_ready(self) -> bool:
         return self._n >= self._min_streak
 
+    def get_n(self) -> int:
+        """Возвращает текущую длину серии чистых замеров."""
+        return self._n
+
     def reset(self) -> None:
         self._n = 0
         self._gi = 0
@@ -608,6 +612,7 @@ if __name__ == '__main__':
             print(
                 f"    -> Quality: {result.air_quality:.1f}% "
                 f"(accuracy={result.accuracy}, "
+                f"streak={clean_air.get_n()}/{MIN_CLEAN_SERIES}, "
                 f"comp_gas={result.comp_gas:.1f} Ohm, "
                 f"baseline={result.gas_baseline:.1f} Ohm, "
                 f"abs_hum={result.absolute_humidity:.2f} g/m3)"
