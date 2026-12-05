@@ -62,12 +62,12 @@ Important: this is NOT the Bosch BSEC IAQ and NOT the EPA AQI (both are 0..500 w
 
 Scale:
 
-| Range | Assessment |
-|-------|------------|
-| 90..100 % | clean air (normal humidity/temperature variation) |
-| 70..89 % | light pollution (cooking, mild household odor) |
-| 40..69 % | noticeable pollution (perfume, hairspray, tobacco smoke) |
-| 0..39 % | critical pollution (solvents, gasoline, smoke) |
+| Range     | Assessment                                               |
+|-----------|----------------------------------------------------------|
+| 90..100 % | clean air (normal humidity/temperature variation)        |
+| 70..89 %  | light pollution (cooking, mild household odor)           |
+| 40..69 %  | noticeable pollution (perfume, hairspray, tobacco smoke) |
+| 0..39 %   | critical pollution (solvents, gasoline, smoke)           |
 
 ### Why its own code and not BSEC
 - Closed source: Bosch ships BSEC as compiled binaries (.a/.o) for specific architectures.
@@ -99,12 +99,12 @@ if res is not None:
 ### accuracy (RU: уверенность)
 A BSEC-like accuracy level from 0 to 3:
 
-| Value | Meaning |
-|-------|---------|
-| 0 | Stabilizing: burn-in (RU: прогрев) not finished |
-| 1 | Low: fewer than `gas_recal_period` working cycles after burn-in |
-| 2 | Medium: from `gas_recal_period` to `10 * gas_recal_period` |
-| 3 | High: `10 * gas_recal_period` and more |
+| Value | Meaning                                                         |
+|-------|-----------------------------------------------------------------|
+| 0     | Stabilizing: burn-in (RU: прогрев) not finished                 |
+| 1     | Low: fewer than `gas_recal_period` working cycles after burn-in |
+| 2     | Medium: from `gas_recal_period` to `10 * gas_recal_period`      |
+| 3     | High: `10 * gas_recal_period` and more                          |
 
 `accuracy = 3` is part of the definition of a clean measurement (RU: чистый замер).
 
@@ -204,12 +204,12 @@ Saving is atomic: data is written to `*.tmp` first and then `os.rename` replaces
 
 `save_to_file()` returns an int status code (not a bool), so the caller can distinguish a real write from "already up to date":
 
-| Constant | Value | Meaning |
-|----------|-------|---------|
-| `SAVE_WRITTEN` | 1 | The state was written to disk now |
-| `SAVE_UNCHANGED` | 0 | The state did not change since the last successful write in this session; the presence of the file on disk is NOT checked |
-| `SAVE_EMPTY` | -1 | Nothing to save: no accepted measurements yet (`cycle_count == 0`) |
-| `SAVE_ERROR` | -2 | The write failed: an exception was caught by the `save_state()` wrapper |
+| Constant         | Value | Meaning                                                                                                                   |
+|------------------|-------|---------------------------------------------------------------------------------------------------------------------------|
+| `SAVE_WRITTEN`   | 1     | The state was written to disk now                                                                                         |
+| `SAVE_UNCHANGED` | 0     | The state did not change since the last successful write in this session; the presence of the file on disk is NOT checked |
+| `SAVE_EMPTY`     | -1    | Nothing to save: no accepted measurements yet (`cycle_count == 0`)                                                        |
+| `SAVE_ERROR`     | -2    | The write failed: an exception was caught by the `save_state()` wrapper                                                   |
 
 All codes are declared in `air_quality/tracker.py`. `SAVE_ERROR` is returned only by the `save_state()` wrapper in `main.py`; the tracker itself never emits it.
 
