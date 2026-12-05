@@ -4,7 +4,9 @@ import math
 import time
 from micropython import const
 from machine import I2C, SoftI2C, Pin
-from air_quality.tracker import AirQualityIndex
+from air_quality.tracker import (AirQualityIndex, AQIResult,
+                                 SAVE_WRITTEN, SAVE_UNCHANGED, SAVE_EMPTY,
+                                 SAVE_ERROR)
 from sensor_pack_2.bus_service import I2cAdapter
 from bme680mod import BME680
 
@@ -19,6 +21,10 @@ CLEAN_AQI_THRESHOLD = const(95) # [%]
 BASELINE_GAP_EPS = 0.05
 # Выход из главного цикла после стольких чистых снимков
 MAX_CLEAN_SAVES = const(3)
+MAX_SAVE_FAILS = const(3)
+# Период контрольной точки прогрева (в циклах): раз в столько принятых измерений
+# состояние сохраняется, чтобы потеря питания не откатывала прогрев к нулю.
+BURN_IN_SAVE_PERIOD = const(500)
 # Стабильность эталона
 # Порог в долях. baseline считается устоявшимся, если между пересчётами
 # калибровочного окна (окно GAS_RECAL_TIME_S секунд) смещается менее чем на 1 %.
@@ -44,12 +50,13 @@ BURN_IN_TIME_S = const(11 * 60)       # прогрев чувствительн�
 CLEAN_SERIES_TIME_S = const(10 * 60)  # серия чистых замеров для снимка
 FLAT_WINDOW_TIME_S = const(72)        # окно плоскости и кольца gap
 SESSION_TIME_S = const(70 * 60)       # burn-in + разгон точности + 3 серии
+GAS_GUARD_TIME_S = const(23)          # терпение к серии неверных газовых отсчётов
 
 
 class BaselineStability:
     """Следит за устоявшимся эталоном (gas_baseline).
 
-    Признак готовности - не максимум значения, а равнина на высоком уровне. Общий дрейф baseline за серию
+    Признак готовности это не максимум значения, а равнина(плоская горизонт. часть графика) на высоком уровне. Общий дрейф baseline за серию
     пересчётов калибровочного окна меньше порога.
     """
 
@@ -83,6 +90,18 @@ class BaselineStability:
         """Возвращает текущий baseline (для диагностики)."""
         return self._last
 
+    def reset(self) -> None:
+        """Сбрасывает накопленную серию стабильных окон.
+
+        Вызывается после снимка эталона. Счётчик стабильных окон обнуляется,
+        чтобы каждый следующий снимок заново набирал серию стабильных окон,
+        а не опирался на стабильность, подтверждённую для прошлого снимка.
+        Последний baseline (_last) сохраняется: дрейф следующей серии
+        считается от него.
+        """
+        self._drift = 0.0
+        self._windows = 0
+
 
 class CleanAirStreak:
     """Счётчик чистых замеров подряд - сторож снимка эталона.
@@ -94,8 +113,8 @@ class CleanAirStreak:
     Класс накапливает серию чистых замеров. Замер, не прошедший хотя бы одно из
     двух условий чистого замера (accuracy = 3 и качество воздуха не ниже
     порога), разрывает серию: счётчик и вся накопленная статистика
-    сбрасываются (reset()). Снимок эталона main.py делает только когда
-    одновременно выполнены все три условия:
+    сбрасываются (reset()). Класс даёт три из четырёх условий снимка,
+    но решение принимает экземпляр SnapshotGate:
 
       1. Длина серии (is_ready) - отсекает случайный выброс: одиночный
          чистый замер среди загрязнённого воздуха не перепишет файл.
@@ -238,17 +257,129 @@ class InvalidGasGuard:
         return self._n < self._max_streak
 
 
-def save_state(_tracker: AirQualityIndex, reason_val: str = "unknown") -> bool:
+def save_state(_tracker: AirQualityIndex, reason_val: str = "unknown") -> int:
+    """Сохраняет состояние трекера в AQI_STATE_FILE и выводит результат в консоль.
+
+    Использует глобальный AQI_STATE_FILE; трекер передаётся параметром.
+    Исключения глушатся намеренно: сбой записи во flash не должен прерывать
+    цикл измерений, поэтому функцию безопасно вызывать и из finally (наружу
+    исключение не уйдёт).
+
+    Возвращает код статуса (int), а не bool: так вызывающий код отличает
+    реальную запись (SAVE_WRITTEN) от "уже актуально" (SAVE_UNCHANGED).
+
+    Моменты вызова: контрольная точка прогрева, завершение прогрева, снимок
+    чистого воздуха, а также перед machine.deepsleep() - блок finally при
+    deepsleep не выполняется, состояние нужно сохранить заранее.
+
+    ВАЖНО: main.py намеренно НЕ вызывает save_state() в finally при штатном
+    завершении. После прогрева состояние записывается только по снимку эталона
+    (когда открыты все гейты): непроверенное окно не должно перезаписывать
+    проверенный эталон. Отсутствие вызова в finally - это политика, а не
+    забывчивость.
+
+    :param _tracker: экземпляр AirQualityIndex.
+    :param reason_val: короткая метка причины для журнала, например
+        "burn-in checkpoint", "burn-in complete", "clean air snapshot".
+    :return: SAVE_WRITTEN - записано сейчас; SAVE_UNCHANGED - состояние не
+        менялось с последней успешной записи в этом сеансе, записи не было
+        (наличие файла на диске не проверяется); SAVE_EMPTY - сохранять нечего
+        (нет принятых измерений); SAVE_ERROR - запись не удалась (исключение
+        перехвачено).
+    """
     try:
-        ret_val = _tracker.save_to_file(AQI_STATE_FILE)
-        if ret_val:
-            print(f"AQI state saved to file: {AQI_STATE_FILE} ({reason_val})")
-        else:
+        status = _tracker.save_to_file(AQI_STATE_FILE)
+        if status == SAVE_WRITTEN:
+            print(f"AQI state saved: {AQI_STATE_FILE} ({reason_val})")
+        elif status == SAVE_UNCHANGED:
+            print(f"AQI state unchanged since last save: {AQI_STATE_FILE} ({reason_val})")
+        elif status == SAVE_EMPTY:
             print("AQI state not saved: no data yet")
-        return ret_val
+        return status
     except Exception as ex:
         print(f"Warning: failed to save AQI state: {ex}")
-        return False
+        return SAVE_ERROR
+
+
+class SnapshotGate:
+    """Политика снимков эталона: условия снимка плюс счётчики.
+
+    Владеет двумя сторожами (CleanAirStreak, BaselineStability) и всеми
+    счётчиками политики снимков. Проверяет четыре условия и решает, разрешён
+    ли снимок, сколько снимков уже сделано и сколько записей подряд
+    провалилось. Сама запись во flash - снаружи: политика отделена от I/O.
+
+    Снимок готов к сохранению, когда одновременно выполнены четыре условия:
+      1. длина последовательности чистых измерений (is_ready);
+      2. устоявшийся эталон между пересчётами окна (stability);
+      3. плоскость сигнала в последнем окне (is_flat);
+      4. сигнал и эталон согласованы (gap_mean).
+    """
+
+    def __init__(self, air_clean: CleanAirStreak, stab: BaselineStability,
+                 flatness_eps: float, gap_eps: float,
+                 max_clean_saves: int, max_save_fails: int):
+        self._clean = air_clean
+        self._stability = stab
+        self._flatness_eps = flatness_eps
+        self._gap_eps = gap_eps
+        self._max_clean_saves = max_clean_saves
+        self._max_save_fails = max_save_fails
+        # подтверждённых снимков сделано
+        self._clean_saves = 0
+        # записей подряд закончились неудачей
+        self._save_fails = 0
+
+    def update(self, value: AQIResult, recalculated: bool) -> None:
+        """Обновление.
+
+        :param value: AQIResult от tracker.update(), не None.
+        :param recalculated: True, если трекер в этом замере пересчитал окно
+            (tracker.get_gas_recal_step() == 0). Между пересчётами эталон
+            не меняется, кормить stability чаще бессмысленно.
+        """
+        if recalculated:
+            self._stability.update(value.gas_baseline)
+        _gap = abs(value.comp_gas - value.gas_baseline) / value.gas_baseline
+        self._clean.update(value.accuracy, value.air_quality, _gap, value.comp_gas)
+
+    def is_ready(self) -> bool:
+        """Истина, когда эталон можно записать. Дешёвые проверки первыми."""
+        return (self._clean.is_ready()
+                and self._stability.is_ready()
+                and self._clean.is_flat(self._flatness_eps)
+                and self._clean.gap_mean() < self._gap_eps)
+
+    def is_done(self) -> bool:
+        """Истина, когда сделаны все запланированные чистые снимки."""
+        return self._clean_saves >= self._max_clean_saves
+
+    def get_clean_saves(self) -> int:
+        """Число уже сделанных чистых снимков (для журнала)."""
+        return self._clean_saves
+
+    def note_saved(self) -> None:
+        """Успешная запись снимка.
+
+        Сбрасывает серию чистых замеров и стабильность эталона, увеличивает
+        счётчик снимков и обнуляет счётчик подряд-сбоев. Каждый следующий
+        снимок заново набирает и серию чистых замеров, и серию стабильных
+        окон: стабильность, подтверждённая для прошлого эталона, к текущему
+        не относится!
+        """
+        self._clean.reset()
+        self._stability.reset()
+        self._clean_saves += 1
+        self._save_fails = 0
+
+    def note_save_failed(self) -> bool:
+        """Регистрирует неудачную запись снимка.
+
+        :return: True, если исчерпан лимит подряд-сбоев (пора остановиться).
+        """
+        self._save_fails += 1
+        return self._save_fails >= self._max_save_fails
+
 
 
 if __name__ == '__main__':
@@ -303,9 +434,11 @@ if __name__ == '__main__':
 
         print(f"[{i + 1}] T={t:.2f} гр. Ц.; H={h:.2f} %; P={pas:.2f} Pa;")
 
+    # Тот, кого не интересует качество воздуха(MOx датчик) может остановиться сдесь и ограничится циклом for i in range(TPH_ONLY_COUNT):
+    
     # Конец первого цикла. Теперь настраиваю нагреватель и включаем измерение сопротивления датчика газа.
     # heater_enable() устанавливает бит run_gas=1 и сбрасывает бит heat_off=0 (только кэш!).
-    # Профили res_heat/gas_wait/idac в кэше пустые - их установит метод heater_set_point.
+    # Профиль res_heat/gas_wait/idac уже установлен методом heater_set_point() выше.
     bme.heater_enable()
     #
     if bgas:
@@ -335,7 +468,9 @@ if __name__ == '__main__':
     tracker = AirQualityIndex(burn_in_cycles=burn_in_cycles, gas_recal_period=recal_window_cycles)
     # Загрузка сохраненного состояния с проверкой результата
     if tracker.load_from_file(AQI_STATE_FILE):
-        print(f"AQI state loaded from {AQI_STATE_FILE} (accuracy: {tracker.get_accuracy()}/3)")
+        print(f"AQI state loaded from {AQI_STATE_FILE} "
+              f"(accuracy: {tracker.get_accuracy()}/3, "
+              f"burn-in remaining: {tracker.get_burn_in_cycles()})")
     else:
         print("Starting AQI tracker from scratch (no valid state file found)")
 
@@ -398,30 +533,32 @@ if __name__ == '__main__':
     # политика сохранения эталонного состояния в файл
     stability = BaselineStability(BASELINE_STABLE_EPS, MIN_STABLE_WINDOWS, tracker.gas_baseline())
     clean_air = CleanAirStreak(MIN_CLEAN_SERIES, CLEAN_AQI_THRESHOLD, FLAT_WINDOW)
-    gas_guard = InvalidGasGuard(200)
+    gate = SnapshotGate(clean_air, stability, FLATNESS_EPS, BASELINE_GAP_EPS,
+                        MAX_CLEAN_SAVES, MAX_SAVE_FAILS)
+    gas_guard = InvalidGasGuard(round(GAS_GUARD_TIME_S * cycles_per_second))
 
     # номер измерения для журнала
     cycle = 0
-    # Счётчик сделанных чистых снимков
-    clean_saves = 0
     burn_in_saved = tracker.get_burn_in_cycles() == 0
     # Причина выхода (для финальной строки лога):
     #   None - цикл завершился сам, по одному из двух условий while:
-    #          * "сделаны все чистые снимки" - clean_saves достиг MAX_CLEAN_SAVES,
+    #          * "сделаны все чистые снимки" - gate.is_done() истинно,
     #            то есть набрано нужное число подтверждённых снимков эталона;
     #          * "бюджет циклов" - cycle достиг MAX_MAIN_CYCLES. Это предел числа
     #            итераций главного цикла, вычисленный из SESSION_TIME_S и
     #            фактического периода датчика (защита от бесконечной сессии);
-    #   "interrupted by user" - нажали Ctrl-C;
+    #   "Interrupted by user" - нажали Ctrl-C;
     #   "too many invalid gas readings" - сработал InvalidGasGuard: защита от
     #          зависшего/неисправного газового датчика (слишком много неверных
-    #          отсчётов подряд).
+    #          отсчётов подряд);
+    #   "state save failed" - запись снимка провалилась MAX_SAVE_FAILS раз
+    #          подряд (сбои flash); сессия остановлена досрочно.
     exit_reason = None
     start_t = time.ticks_ms()
 
     # Правильная последовательность для этого драйвера: запуск -> ожидание -> next(bme)
     try:
-        while clean_saves < MAX_CLEAN_SAVES and cycle < MAX_MAIN_CYCLES:
+        while not gate.is_done() and cycle < MAX_MAIN_CYCLES:
             cycle += 1
             # Запускаю измерение
             bme.start_measurement()
@@ -455,18 +592,18 @@ if __name__ == '__main__':
                     print(f"    -> Air quality: warming up... (burn-in remaining: {remaining})")
                 if remaining == 0 and not burn_in_saved:
                     burn_in_saved = True
-                    # Первый снимок эталона: burn-in произведен. Файл перезапишется,
-                    # только если burn-in проходил в заведомо чистом воздухе!
+                    # Первый снимок эталона: burn-in произведен. Сохраняю
+                    # безусловно; статус не проверяю - потеря ограничена
+                    # периодом чекпойнта.
                     save_state(tracker, "burn-in complete")
+                elif remaining > 0 and remaining % BURN_IN_SAVE_PERIOD == 0:
+                    # контрольная точка прогрева: сохраняю, чтобы потеря питания не
+                    # откатывала прогресс на ноль.
+                    save_state(tracker, f"burn-in checkpoint (remaining {remaining})")
                 continue
 
-            # Подсчет
-            # Значение result.gas_baseline здесь свежее
-            if tracker.get_gas_recal_step() == 0:
-                stability.update(result.gas_baseline)
-
-            gap = abs(result.comp_gas - result.gas_baseline) / result.gas_baseline
-            clean_air.update(result.accuracy, result.air_quality, gap, result.comp_gas)
+            # Обновление значений сторожей снимка.
+            gate.update(result, tracker.get_gas_recal_step() == 0)
 
             print(
                 f"    -> Quality: {result.air_quality:.1f}% "
@@ -476,33 +613,40 @@ if __name__ == '__main__':
                 f"abs_hum={result.absolute_humidity:.2f} g/m3)"
             )
 
-            if (clean_air.is_ready()
-                    and clean_air.is_flat(FLATNESS_EPS)
-                    and clean_air.gap_mean() < BASELINE_GAP_EPS
-                    and stability.is_ready()):
-                if save_state(tracker, f"clean air snapshot (cycle {cycle})"):
-                    clean_air.reset()
-                    clean_saves += 1
+            if gate.is_ready():
+                status = save_state(tracker, f"clean air snapshot (cycle {cycle})")
+                if status == SAVE_WRITTEN or status == SAVE_UNCHANGED:
+                    # файл актуален: записан сейчас либо не менялся с последней
+                    # успешной записи в этом сеансе - снимок подтверждён.
+                    # Наличие файла на диске не проверяется (см. save_to_file).
+                    gate.note_saved()
+                elif status == SAVE_EMPTY:
+                    # нечего сохранять - это не сбой записи
+                    pass
+                elif gate.note_save_failed():
+                    exit_reason = "state save failed"
+                    break
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
-        exit_reason = "interrupted by user"
+        exit_reason = "Interrupted by user"
     finally:
         elapsed_ms = time.ticks_diff(time.ticks_ms(), start_t)
         actual_period_ms = elapsed_ms / cycle if cycle > 0 else 0.0
         reason = exit_reason
         if reason is None:
-            if clean_saves >= MAX_CLEAN_SAVES:
-                reason = "max clean snapshots reached"
+            if gate.is_done():
+                reason = "Max clean snapshots reached."
             elif cycle >= MAX_MAIN_CYCLES:
-                reason = "cycle budget"
+                reason = "Cycle budget."
             else:
-                reason = "loop ended"
+                reason = "Main loop ended."
 
+        snap = f"snapshots {gate.get_clean_saves()}/{MAX_CLEAN_SAVES}"
         if actual_period_ms > 0:
             minutes, seconds = divmod(elapsed_ms // MS_PER_SECOND, SECONDS_PER_MINUTE)
-            print(f"\nExit: {reason} after {cycle} cycles "
+            print(f"\nExit: {reason} after {cycle} cycles, {snap} "
                   f"({minutes} min {seconds:02d} s, period {actual_period_ms:.0f} ms/cycle "
                   f"(calc {period_ms:.0f}), ~{MS_PER_SECOND / actual_period_ms:.1f} Hz)")
         else:
-            print(f"\nExit: {reason} after {cycle} cycles")
+            print(f"\nExit: {reason} after {cycle} cycles, {snap}")

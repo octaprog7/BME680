@@ -89,8 +89,8 @@ class AQIResult:
         self.absolute_humidity = 0.0
 
 # Постоянные
-# Версия формата файла состояния трекера (4: добавлен CRC-8 заголовок)
-_AQI_STATE_VERSION = const(4)
+# Версия формата файла состояния трекера
+_AQI_STATE_VERSION = const(5)
 # CRC-8 файла состояния: полином 0x31, начальное значение 0xFF (см. crc_mod.py)
 _STATE_CRC_POLY = const(0x31)
 _STATE_CRC_INIT = const(0xFF)
@@ -100,6 +100,32 @@ _BURN_IN_TAIL = const(60)
 _MAX_CALIBRATION_SIZE = const(100)
 _MIN_GAS_RESISTANCE = 1.0   # Ом
 _MAX_GAS_RESISTANCE = 10E6  # Ом
+# Верхняя граница comp_gas. Окно хранит float32 (array('f')), поэтому значения
+# выше этого предела отвергаются, чтобы не получить inf внутри буфера.
+_MAX_COMP_GAS = 1e30
+
+# Статусы сохранения состояния (int вместо bool: True раньше смешивал
+# "записано сейчас" и "уже актуально, записи не было").
+SAVE_WRITTEN = const(1)    # состояние записано на диск сейчас
+SAVE_UNCHANGED = const(0)  # состояние не менялось с последней успешной записи
+                           # в этом сеансе; наличие файла на диске НЕ проверяется
+SAVE_EMPTY = const(-1)     # сохранять нечего: нет ни одного принятого измерения
+# SAVE_ERROR возвращает только обёртка save_state() в main.py: сам трекер его
+# не выдаёт (save_to_file() возбуждает OSError, которое ловит обёртка).
+# Объявлен здесь, чтобы все коды статусов жили в одном числовом пространстве.
+SAVE_ERROR = const(-2)     # запись не удалась: исключение перехвачено обёрткой
+
+
+def _float_close(a, b) -> bool:
+    """Сравнение двух float с допуском.
+
+    Нужно для сверки коэффициентов калибровки: в MicroPython math.isclose
+    может отсутствовать, а точное сравнение float хрупко (JSON-сериализация).
+    """
+    if a == b:
+        return True
+    d = abs(a - b)
+    return d <= 1e-12 or d <= 1e-9 * max(abs(a), abs(b))
 
 
 class AirQualityIndex:
@@ -160,9 +186,10 @@ class AirQualityIndex:
         :param t_slope: температурный коэффициент d(ln R)/dT, измеряется на
             конкретной плате. Ноль означает, что поправка выключена. Зависит
             от профиля нагрева.
-        :param t_ref: опорная температура поправки. В отношении сигнал/эталон
-            сокращается, поэтому влияет только на абсолютные значения comp_gas
-            в окне и в файле, но не на результат сравнения.
+        :param t_ref: опорная температура температурной поправки. Внутри одного
+            сеанса в отношении сигнал/эталон сокращается, но окно в файле
+            состояния записано со старым t_ref, поэтому t_ref сохраняется и
+            сверяется при загрузке (как ph_slope/t_slope).
         """
         if burn_in_cycles < _MIN_BURN_IN_CYCLES:
             raise ValueError(f"burn_in_cycles must be >= {_MIN_BURN_IN_CYCLES}")
@@ -172,6 +199,10 @@ class AirQualityIndex:
             raise ValueError("ph_slope out of range")
         if not -0.1 <= t_slope <= 0.1:
             raise ValueError("t_slope out of range")
+        if not isinstance(t_ref, (int, float)):
+            raise ValueError("t_ref out of range")
+        if not math.isfinite(t_ref) or not -40.0 <= t_ref <= 85.0:
+            raise ValueError("t_ref out of range")
 
         self._slope = ph_slope
         self._burn_in_total = burn_in_cycles
@@ -232,7 +263,12 @@ class AirQualityIndex:
         return self._gas_recal_step
 
     def is_stabilized(self) -> bool:
-        """True, если прогрев завершен и результатам можно доверять."""
+        """True, если прогрев (burn-in) завершен.
+
+        Это ещё не максимальная уверенность: accuracy становится 3 только
+        через 10 * gas_recal_period рабочих циклов после прогрева
+        (см. get_accuracy()).
+        """
         return self._burn_in_remaining <= 0
 
     def gas_baseline(self) -> float:
@@ -258,17 +294,18 @@ class AirQualityIndex:
         загрузке с текущими значениями конструктора):
           - version  - версия формата/семантики файла состояния;
           - ph_slope - коэффициент компенсации влажности;
-          - t_slope  - температурный коэффициент компенсации.
+          - t_slope  - температурный коэффициент компенсации;
+          - t_ref    - опорная температура температурной поправки.
 
         Окно хранит comp_gas, посчитанные именно с этими коэффициентами,
         поэтому load_state сверяет их: расхождение означает, что файл устарел
         (ValueError -> "starting fresh").
 
-        Примечание: t_ref сознательно не сохраняется. И текущее значение,
-        и эталон умножаются на одну и ту же поправку
-        exp(t_slope * (T - t_ref)), поэтому при сравнении (расчет AQI)
-        множитель сокращается. t_ref влияет только на абсолютные значения
-        comp_gas, но не на результат сравнения.
+        Примечание: t_ref тоже сохраняется и сверяется. Внутри одного сеанса
+        множитель exp(-t_slope * t_ref) сокращается в отношении сигнал/эталон,
+        но окно в файле записано со старым t_ref: при его смене между сеансами
+        масштаб нового comp_gas и эталона разойдется, и без сверки t_ref это
+        исказило бы AQI.
 
         См. также: load_state, save_to_file.
         :return: dict для json.dump().
@@ -284,6 +321,7 @@ class AirQualityIndex:
             "cycle_count": self._cycle_count,
             "t_slope": self._t_slope,
             "ph_slope": self._slope,
+            "t_ref": self._t_ref,
         }
 
     def load_state(self, state: dict):
@@ -291,11 +329,11 @@ class AirQualityIndex:
 
         Соглашение: данные в файле имеют смысл только при тех параметрах
         калибровки, при которых они были посчитаны. Окно хранит значения
-        comp_gas, скомпенсированные теми значениями ph_slope/t_slope, что были
-        при записи. Поэтому:
-          - поля состояния (baseline, окно, счетчики) восстанавливаются
-            из файла;
-          - поля параметров (version, burn_in_total, ph_slope, t_slope)
+        comp_gas, скомпенсированные теми значениями ph_slope/t_slope/t_ref, что
+        были при записи. Поэтому:
+          - поля состояния (burn_in_total, burn_in_remaining, baseline, окно,
+            счетчики) восстанавливаются из файла;
+          - поля параметров (version, ph_slope, t_slope, t_ref)
             НЕ восстанавливаются, а сверяются с текущими значениями
             конструктора.
 
@@ -318,19 +356,32 @@ class AirQualityIndex:
         if not isinstance(burn_in, int) or burn_in < 0:
             raise ValueError("Invalid burn_in_remaining: %r" % (burn_in,))
 
-        if state.get("burn_in_total") != self._burn_in_total:
-            raise ValueError("burn_in_cycles differs from saved state")
+        # burn_in_total - факт о состоявшемся (или идущем) прогреве, а не
+        # параметр калибровки: восстанавливаю его из файла, а не сверяю.
+        burn_in_total = state.get("burn_in_total")
+        if not isinstance(burn_in_total, int) or burn_in_total < _MIN_BURN_IN_CYCLES:
+            raise ValueError("Invalid burn_in_total: %r" % (burn_in_total,))
+        if burn_in > burn_in_total:
+            raise ValueError("burn_in_remaining exceeds burn_in_total")
 
         # Окно записано именно с этими значениями коэффициентов!
+        # Сверяю с допуском: точное сравнение float хрупко (JSON-сериализация).
         for name, actual in (("t_slope", self._t_slope),
-                             ("ph_slope", self._slope)):
+                             ("ph_slope", self._slope),
+                             ("t_ref", self._t_ref)):
             saved = state.get(name)
-            if not isinstance(saved, (int, float)) or saved != actual:
+            if not isinstance(saved, (int, float)) or not _float_close(saved, actual):
                 raise ValueError(f"{name} differs from saved state: {saved!r} != {actual!r}")
 
         baseline = state.get("gas_baseline")
-        if not isinstance(baseline, (int, float)) or not math.isfinite(baseline) or baseline <= 0:
+        if not isinstance(baseline, (int, float)) or not math.isfinite(baseline) or baseline < 0:
             raise ValueError("Invalid gas_baseline: %r" % (baseline,))
+        # baseline == 0 допустим только для незавершённого прогрева (чекпойнт).
+        if burn_in == 0 and baseline <= 0:
+            raise ValueError("gas_baseline must be positive when burn-in is finished")
+        # При незавершённом прогреве эталон ещё не сформирован: он ровно 0.
+        if burn_in > 0 and baseline > 0:
+            raise ValueError("gas_baseline must be 0 while burn-in is in progress")
 
         cal_data = state.get("gas_cal_data", [])
         if not isinstance(cal_data, list):
@@ -351,21 +402,24 @@ class AirQualityIndex:
         if not isinstance(cycle_count, int) or cycle_count < 0:
             raise ValueError("Invalid cycle_count: %r" % (cycle_count,))
 
+        # cycle_count не может быть меньше числа уже пройденных циклов прогрева,
+        # иначе get_accuracy() получит отрицательный n.
+        burn_in_done = burn_in_total - burn_in
+        if cycle_count < burn_in_done:
+            raise ValueError("cycle_count is inconsistent with burn-in progress")
+
         # --- всё в порядке, присваиваю ---
-        self._burn_in_remaining = min(burn_in, self._burn_in_total)
+        self._burn_in_total = burn_in_total
+        self._burn_in_remaining = burn_in
         self._gas_baseline = float(baseline)
         self._gas_cal_data.clear()
         for val in cal_data:
             self._gas_cal_data.push(val)
         self._gas_recal_step = recal_step
         self._cycle_count = cycle_count
-        #
         self._saved_cycle_count = cycle_count
-        # Окно пересчёта вычисляется от периода датчика и может смениться
-        # между сессиями! Шаг из файла со старым окном не имеет смысла.
-        self._gas_recal_step = 0
 
-    def save_to_file(self, filename: str) -> bool:
+    def save_to_file(self, filename: str) -> int:
         """Сохраняет состояние трекера в JSON-файл.
 
         Вызов дорогой: запись во flash (износ ячеек) плюс выделение ОЗУ под
@@ -380,44 +434,55 @@ class AirQualityIndex:
 
         Когда вызывать:
           - сразу после завершения прогрева (get_burn_in_cycles() стал 0) -
-            обязательно, иначе прогрев придется проходить заново;
+            обязательно;
+          - периодически во время прогрева: это чекпойнт, чтобы потеря питания
+            не откатывала прогресс к нулю (разумно раз в несколько сотен циклов);
           - периодически во время работы: значимые данные (gas_cal_data,
             gas_baseline) меняются раз в gas_recal_period циклов. Разумный
             интервал - 10 обновлений окна (10 * gas_recal_period измерений);
           - перед machine.deepsleep() или выключением питания: блок finally при
-            deepsleep не выполняется, состояние нужно сохранить заранее;
-          - при штатном завершении работы (finally / KeyboardInterrupt).
+            deepsleep не выполняется, состояние нужно сохранить заранее.
 
-        Если не вызывать save_to_file, теряются: счетчики cycle_count и
-        gas_recal_step (безобидно, окно наполнится чуть позже) и, если не был
-        сохранен завершенный прогрев, - весь прогрев целиком.
+        Оговорка про finally: вызывающий может ограничить запись только
+        подтверждёнными снимками (см. main.py: после прогрева save_state
+        вызывается лишь когда открыты все гейты/условные ворота снимка). Тогда при штатном
+        завершении работы состояние намеренно НЕ сохраняется: непроверенное
+        окно не должно(!) перезаписывать проверенный эталон, и добавлять вызов в
+        finally не нужно.
+
+        Если не вызывать save_to_file, теряется прогресс: счетчики cycle_count
+        и gas_recal_step, содержимое окна и, если не сохранён завершённый
+        прогрев, весь прогресс целиком.
 
         Формат файла: первая строка "crc8=0xNN" с CRC-8, затем JSON-строка
         состояния. CRC считается по байтам JSON-строки.
 
         :param filename: путь к файлу (например, "aqi_state.json").
-        :return: True, если состояние актуально на диске (записано сейчас или
-            не менялось с последней записи); False, если сохранять нечего -
-            эталон еще не набран (gas_baseline <= 0).
+        :return: код статуса: SAVE_WRITTEN - состояние записано на диск сейчас;
+            SAVE_UNCHANGED - состояние не менялось с последней успешной записи
+            в этом сеансе, запись не выполнялась (наличие файла на диске не
+            проверяется); SAVE_EMPTY - сохранять нечего (ещё не было ни одного
+            принятого измерения, cycle_count == 0).
         :raises OSError: если записать файл не удалось.
         """
 
-        if self._gas_baseline <= 0:
-            return False  # нечего сохранять, эталон ещё не набран
+        if self._cycle_count == 0:
+            return SAVE_EMPTY  # ещё ни одного принятого измерения
         if not self._need_save():
-            return True  # ничего не изменилось
+            return SAVE_UNCHANGED  # ничего не изменилось
         state = self.get_state()
         # Сериализую состояние в строку и считаю CRC-8 по ее байтам.
         payload = json.dumps(state)
         crc = crc8(payload.encode(), _STATE_CRC_POLY, _STATE_CRC_INIT)
         text = "crc8=0x%02X\n%s" % (crc, payload)
-        # Сначала пишу во временный файл, затем атомарно заменяю целевой.
+        # Сначала пишу во временный файл, затем заменяю целевой.
         tmp_filename = filename + ".tmp"
         with open(tmp_filename, "w") as f:
             f.write(text)
         try:
-            # Атомарная замена: rename поверх целевого файла. На POSIX/LittleFS
-            # перезапись атомарна, поэтому при сбое питания состояние не теряется.
+            # На портах, где rename поверх целевого файла поддерживается
+            # (POSIX/LittleFS), замена атомарна. Где нет - см. fallback ниже:
+            # там есть короткое окно без целевого файла (плата за совместимость).
             os.rename(tmp_filename, filename)
         except OSError:
             # rename поверх не поддерживается (например, целевой файл существует
@@ -439,7 +504,7 @@ class AirQualityIndex:
                     pass
         #
         self._saved_cycle_count = self._cycle_count
-        return True
+        return SAVE_WRITTEN
 
     def load_from_file(self, filename):
         """Загружает состояние трекера из файла с проверкой CRC-8.
@@ -467,12 +532,18 @@ class AirQualityIndex:
         # --- проверка CRC-8 ---
         head, sep, payload = raw.partition("\n")
         if not sep:
-            print(f"Warning: AQI state file {filename} has no CRC header, starting fresh")
+            print(f"Warning: AQI state file {filename} has no CRC header (legacy format?), starting fresh")
+            return False
+        if not head.startswith("crc8="):
+            print(f"Warning: AQI state file {filename} has invalid CRC header, starting fresh")
             return False
         try:
-            saved_crc = int(head.split("=", 1)[1], 16)
-        except (IndexError, ValueError):
+            saved_crc = int(head[5:], 16)
+        except ValueError:
             print(f"Warning: AQI state file {filename} has invalid CRC header, starting fresh")
+            return False
+        if not 0 <= saved_crc <= 0xFF:
+            print(f"Warning: AQI state file {filename} has invalid CRC value, starting fresh")
             return False
         if crc8(payload.encode(), _STATE_CRC_POLY, _STATE_CRC_INIT) != saved_crc:
             print(f"Warning: AQI state file {filename} CRC mismatch, starting fresh")
@@ -532,15 +603,17 @@ class AirQualityIndex:
             return None
 
         # Расчёт абсолютной влажности и компенсация газа.
-        # Использую внутренние функции utils без проверки входа: вход уже проверен выше,
+        # Использую публичные функции utils без проверки входа: вход уже проверен выше,
         # повторная проверка была бы лишней работой и могла бы бросить ValueError наружу.
-        rho_max = utils._water_sat_density(temperature)
-        abs_humidity = utils._absolute_humidity(relative_humidity, rho_max)
-        comp_gas = utils._compensate_gas_res(gas_resistance, self._slope, abs_humidity)
+        rho_max = utils.water_sat_density_unchecked(temperature)
+        abs_humidity = utils.absolute_humidity_unchecked(relative_humidity, rho_max)
+        comp_gas = utils.compensate_gas_res_unchecked(gas_resistance, self._slope, abs_humidity)
         # Температурная поправка: k = d(ln(R))/dT, измеряется на плате.
         comp_gas *= math.exp(self._t_slope * (temperature - self._t_ref))
 
-        if not math.isfinite(comp_gas) or comp_gas <= 0:
+        # Верхняя граница: окно хранит float32, слишком большое comp_gas
+        # превратилось бы в inf уже внутри буфера и испортило бы сумму.
+        if not math.isfinite(comp_gas) or comp_gas <= 0 or comp_gas > _MAX_COMP_GAS:
             return None
 
         self._cycle_count += 1

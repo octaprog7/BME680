@@ -53,6 +53,16 @@ WARNING: Supply voltage for BME680 is 3.3 Volts ONLY! Do not connect to 5V.
 Важное примечание: Данный модуль вычисляет относительный индекс. Он не является алгоритмом Bosch BSEC. Если вашему проекту требуются абсолютные значения (например, eCO2 в ppm или точный VOC-индекс по стандарту Bosch), нужно использовать официальную библиотеку BSEC2 с компиляцией C-обертки.
 Но для большинства задач слежения и автоматизации за качеством воздуха, данного относительного трекера будет достаточно!
 
+### Результат update() (AQIResult)
+`AirQualityIndex.update(...)` возвращает объект `AQIResult` с полями `air_quality`, `accuracy`, `comp_gas`, `gas_baseline`, `absolute_humidity`.
+Важно: это переиспользуемый объект - трекер обновляет один и тот же экземпляр при каждом вызове, поэтому сохранять ссылку между вызовами нельзя. Для сохранения значения делайте снимок полей:
+```python
+res = tracker.update(t, h, gas)
+if res is not None:
+    snapshot = (res.air_quality, res.accuracy, res.comp_gas,
+                res.gas_baseline, res.absolute_humidity)
+```
+
 
 ## Нагреватель BME680 и влияние на измерение температуры
 
@@ -99,3 +109,13 @@ The module outputs a relative air quality index from 0% to 100%:
 - 0% = heavy pollution (gas sensor resistance has dropped significantly relative to the baseline).
 
 Important Note: This module calculates a relative index. It is not the proprietary Bosch BSEC algorithm. If your project requires absolute values (e.g., eCO2 in ppm or official Bosch VOC index), you must use the official BSEC2 library with a C-wrapper.
+
+### update() result (AQIResult)
+`AirQualityIndex.update(...)` returns an `AQIResult` object with fields `air_quality`, `accuracy`, `comp_gas`, `gas_baseline`, `absolute_humidity`.
+Important: it is a reusable object - the tracker updates the same instance on every call, so do not keep a reference between calls. Take a snapshot of the fields instead:
+```python
+res = tracker.update(t, h, gas)
+if res is not None:
+    snapshot = (res.air_quality, res.accuracy, res.comp_gas,
+                res.gas_baseline, res.absolute_humidity)
+```

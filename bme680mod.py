@@ -498,8 +498,8 @@ class BME680(IBaseAirPresSensor, Iterator):
     @staticmethod
     def _set_field(dst: BitFields, value: int, field_name: str | None = None) -> int:
         """Устанавливает значение поля, value, по его имени, field_name, в хранилище dst.
-        Если field_name is None, будет установлено сырое значение регистра.
-        Возвращает сырое значение регистра из хранилища!"""
+        Если field_name is None, будет установлено сырое (не обработанное) значение регистра.
+        Возвращает сырое (не обработанное) значение регистра из хранилища!"""
         if field_name is None:
             dst.source = value
         else:
@@ -532,7 +532,7 @@ class BME680(IBaseAirPresSensor, Iterator):
 
     def get_field(self, field_name: str | None = None) -> int | bool:
         """Возвращает значение битового поля по имени из кэша соответствующего регистра.
-        Если field_name is None, возвращает сырое значение главного регистра ctrl_meas."""
+        Если field_name is None, возвращает сырое (не обработанное) значение главного регистра ctrl_meas."""
         if field_name is None:
             return self._ctrl_fields.source
         return BME680._get_field(self._get_bitfield(field_name), field_name)
@@ -540,8 +540,8 @@ class BME680(IBaseAirPresSensor, Iterator):
     def set_field(self, value: int, field_name: str | None = None) -> int:
         """Устанавливает значение поля, value, по его имени в кэше соответствующего регистра.
         ФИЗИЧЕСКОЙ ЗАПИСИ НЕТ! Она выполняется только в start_measurement()!
-        Если field_name is None, будет установлено сырое значение главного регистра ctrl_meas.
-        Возвращает сырое значение регистра из кэша."""
+        Если field_name is None, будет установлено сырое (не обработанное) значение главного регистра ctrl_meas.
+        Возвращает сырое (не обработанное) значение регистра из кэша."""
         if field_name is None:
             self._ctrl_fields.source = value
             return value
@@ -828,7 +828,7 @@ class BME680(IBaseAirPresSensor, Iterator):
     #   интерфейс IBaseSensorEx
     def get_data_status(self, raw: bool = True):
         """Интерфейсный метод (IBaseSensorEx). Состояние готовности данных.
-        raw=True: сырое значение регистра статуса измерения 0x1D.
+        raw=True: сырое (не обработанное) значение регистра статуса измерения 0x1D.
         raw=False: кортеж get_gas_meas_status():
         (new_data_flag, Gas_measuring_status_flag, Measuring_status_flag, Gas_measurement_index)"""
         if raw:
