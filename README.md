@@ -1,5 +1,15 @@
 # BME680 MicroPython Module
 
+## Why this library?
+
+Most MicroPython drivers for the BME680 only return raw gas resistance in Ohms, while Bosch's official BSEC library is a closed-source C binary that is hard to integrate into MicroPython. This repository bridges that gap:
+
+- **Ready-to-use Air Quality Index (0–100 %):** Built-in `air_quality` tracker with temperature and humidity compensation - no need to interpret raw Ohms yourself.
+- **Zero-downtime reboots:** Saves calibration state (`aqi_state.json`) atomically with CRC-8 verification, skipping the long burn-in phase after a power cycle.
+- **MCU-friendly & GC-safe:** Pure Python with no `numpy` dependency, $O(1)$ ring buffers, and object reuse to prevent heap fragmentation on ESP32 and RP2040.
+- **Protected baseline:** Four independent validation gates prevent sudden pollution spikes or sensor hangs from corrupting your clean-air reference.
+
+
 **English** | [Русский](README.ru.md)
 
 MicroPython module for the Bosch Sensortec BME680 sensor: pressure, temperature, humidity, and gas (one metal-oxide, MOX, layer). It runs on ESP32, RP2040 (Raspberry Pi Pico), Arduino Nano RP2040 Connect, and any other board with MicroPython firmware.
